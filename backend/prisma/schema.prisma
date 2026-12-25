@@ -1,0 +1,275 @@
+// Prisma Schema for StayLo Platform
+// Documentation: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ==========================================
+// ENUMS
+// ==========================================
+
+enum UserRole {
+  LANDLORD
+  RENTER
+}
+
+enum RoomStatus {
+  AVAILABLE
+  OCCUPIED
+  MAINTENANCE
+}
+
+enum LeaseStatus {
+  ACTIVE
+  TERMINATED
+}
+
+enum InvoiceStatus {
+  PENDING
+  PAID
+  REJECTED
+}
+
+enum PaymentSlipStatus {
+  PENDING_REVIEW
+  APPROVED
+  REJECTED
+}
+
+enum TicketUrgency {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+}
+
+// ==========================================
+// MODELS
+// ==========================================
+
+/// Core user entity for both Landlords and Renters.
+/// Enforces strong credential hashing and UUID primary keys.
+model User {
+  id           String    @id @default(uuid()) @db.Uuid
+  email        String    @unique
+  phoneNumber  String?   @map("phone_number")
+  fullName     String    @map("full_name")
+  username     String    @unique
+  passwordHash String    @map("password_hash")
+  role         UserRole
+  isActive     Boolean   @default(true) @map("is_active")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  // Relationships
+  refreshTokens        RefreshToken[]
+  passwordResetCodes   PasswordResetCode[]
+  ownedRooms           Room[]              @relation("LandlordRooms")
+  landlordLeases       Lease[]             @relation("LandlordLeases")
+  renterLeases         Lease[]             @relation("RenterLeases")
+  issuedInvoices       Invoice[]           @relation("LandlordInvoices")
+  receivedInvoices     Invoice[]           @relation("RenterInvoices")
+  uploadedPaymentSlips PaymentSlip[]       @relation("RenterPaymentSlips")
+  reviewedPaymentSlips PaymentSlip[]       @relation("ReviewerPaymentSlips")
+  reportedTickets      MaintenanceTicket[] @relation("RenterMaintenanceTickets")
+  assignedTickets      MaintenanceTicket[] @relation("LandlordMaintenanceTickets")
+
+  @@index([role])
+  @@index([isActive])
+  @@map("users")
+}
+
+/// Secure hashed refresh tokens for JWT session rotation.
+/// Cascades on user deletion; never stores plaintext tokens.
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+  revokedAt DateTime? @map("revoked_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  // Relationships
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([tokenHash])
+  @@map("refresh_tokens")
+}
+
+/// Short-lived, hashed OTP reset codes for password recovery.
+/// Tracks attempt counts to prevent brute-force verification attacks.
+model PasswordResetCode {
+  id            String    @id @default(uuid()) @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  codeHash      String    @map("code_hash")
+  expiresAt     DateTime  @map("expires_at")
+  attemptsCount Int       @default(0) @map("attempts_count")
+  usedAt        DateTime? @map("used_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  // Relationships
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("password_reset_codes")
+}
+
+/// Property rental unit managed by a Landlord.
+model Room {
+  id              String     @id @default(uuid()) @db.Uuid
+  landlordId      String     @map("landlord_id") @db.Uuid
+  roomNumber      String     @map("room_number")
+  buildingName    String     @map("building_name")
+  propertyAddress String?    @map("property_address")
+  monthlyRent     Decimal    @map("monthly_rent") @db.Decimal(10, 2)
+  status          RoomStatus @default(AVAILABLE)
+  imageUrl        String?    @map("image_url")
+  createdAt       DateTime   @default(now()) @map("created_at")
+  updatedAt       DateTime   @updatedAt @map("updated_at")
+
+  // Relationships
+  landlord           User                @relation("LandlordRooms", fields: [landlordId], references: [id], onDelete: Restrict)
+  leases             Lease[]
+  maintenanceTickets MaintenanceTicket[]
+
+  @@index([landlordId])
+  @@index([status])
+  @@index([buildingName])
+  @@map("rooms")
+}
+
+/// Rental agreement binding a Room, Landlord, and Renter.
+model Lease {
+  id                  String      @id @default(uuid()) @db.Uuid
+  roomId              String      @map("room_id") @db.Uuid
+  landlordId          String      @map("landlord_id") @db.Uuid
+  renterId            String      @map("renter_id") @db.Uuid
+  startDate           DateTime    @map("start_date")
+  endDate             DateTime?   @map("end_date")
+  monthlyRentSnapshot Decimal     @map("monthly_rent_snapshot") @db.Decimal(10, 2)
+  paymentDueDay       Int         @default(5) @map("payment_due_day")
+  status              LeaseStatus @default(ACTIVE)
+  createdAt           DateTime    @default(now()) @map("created_at")
+
+  // Relationships
+  room               Room                @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  landlord           User                @relation("LandlordLeases", fields: [landlordId], references: [id], onDelete: Restrict)
+  renter             User                @relation("RenterLeases", fields: [renterId], references: [id], onDelete: Restrict)
+  invoices           Invoice[]
+  maintenanceTickets MaintenanceTicket[]
+
+  @@index([roomId])
+  @@index([landlordId])
+  @@index([renterId])
+  @@index([status])
+  @@map("leases")
+}
+
+/// Monthly billing invoice with itemized utility and amenity charges.
+/// Faithful to StayLo invoice design (e.g. Room rent, Water, Electricity, Parking, KHQR).
+model Invoice {
+  id                    String        @id @default(uuid()) @db.Uuid
+  invoiceCode           String        @unique @map("invoice_code")
+  leaseId               String?       @map("lease_id") @db.Uuid
+  landlordId           String        @map("landlord_id") @db.Uuid
+  renterId              String        @map("renter_id") @db.Uuid
+  billingMonth          Int           @map("billing_month")
+  billingYear           Int           @map("billing_year")
+  issueDate             DateTime      @map("issue_date")
+  dueDate               DateTime      @map("due_date")
+  roomRent              Decimal       @default(0.00) @map("room_rent") @db.Decimal(10, 2)
+  waterFee              Decimal       @default(0.00) @map("water_fee") @db.Decimal(10, 2)
+  electricityFee        Decimal       @default(0.00) @map("electricity_fee") @db.Decimal(10, 2)
+  garbageFee            Decimal       @default(0.00) @map("garbage_fee") @db.Decimal(10, 2)
+  motorParkingFee       Decimal       @default(0.00) @map("motor_parking_fee") @db.Decimal(10, 2)
+  bikeParkingFee        Decimal       @default(0.00) @map("bike_parking_fee") @db.Decimal(10, 2)
+  carParkingFee         Decimal       @default(0.00) @map("car_parking_fee") @db.Decimal(10, 2)
+  otherCharges          Decimal       @default(0.00) @map("other_charges") @db.Decimal(10, 2)
+  totalAmount           Decimal       @map("total_amount") @db.Decimal(10, 2)
+  abaAccountName        String?       @map("aba_account_name")
+  abaAccountNumber      String?       @map("aba_account_number")
+  khqrImageUrl          String?       @map("khqr_image_url")
+  requirePaymentReceipt Boolean       @default(true) @map("require_payment_receipt")
+  status                InvoiceStatus @default(PENDING)
+  createdAt             DateTime      @default(now()) @map("created_at")
+
+  // Relationships
+  lease        Lease?        @relation(fields: [leaseId], references: [id], onDelete: SetNull)
+  landlord     User          @relation("LandlordInvoices", fields: [landlordId], references: [id], onDelete: Restrict)
+  renter       User          @relation("RenterInvoices", fields: [renterId], references: [id], onDelete: Restrict)
+  paymentSlips PaymentSlip[]
+
+  @@index([invoiceCode])
+  @@index([leaseId])
+  @@index([landlordId])
+  @@index([renterId])
+  @@index([status])
+  @@index([dueDate])
+  @@map("invoices")
+}
+
+/// Renter-submitted payment receipt/slip for manual landlord review.
+model PaymentSlip {
+  id               String            @id @default(uuid()) @db.Uuid
+  invoiceId        String            @map("invoice_id") @db.Uuid
+  renterId         String            @map("renter_id") @db.Uuid
+  receiptImageUrl  String            @map("receipt_image_url")
+  status           PaymentSlipStatus @default(PENDING_REVIEW)
+  rejectionReason  String?           @map("rejection_reason")
+  reviewedById     String?           @map("reviewed_by") @db.Uuid
+  reviewedAt       DateTime?         @map("reviewed_at")
+  createdAt        DateTime          @default(now()) @map("created_at")
+
+  // Relationships
+  invoice    Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  renter     User    @relation("RenterPaymentSlips", fields: [renterId], references: [id], onDelete: Restrict)
+  reviewedBy User?   @relation("ReviewerPaymentSlips", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([invoiceId])
+  @@index([renterId])
+  @@index([status])
+  @@map("payment_slips")
+}
+
+/// Property maintenance or repair request submitted by Renter.
+model MaintenanceTicket {
+  id          String        @id @default(uuid()) @db.Uuid
+  ticketCode  String        @unique @map("ticket_code")
+  roomId      String        @map("room_id") @db.Uuid
+  leaseId     String?       @map("lease_id") @db.Uuid
+  renterId    String        @map("renter_id") @db.Uuid
+  landlordId  String        @map("landlord_id") @db.Uuid
+  title       String
+  description String?
+  urgency     TicketUrgency @default(MEDIUM)
+  imageUrl    String?       @map("image_url")
+  status      TicketStatus  @default(OPEN)
+  createdAt   DateTime      @default(now()) @map("created_at")
+  updatedAt   DateTime      @updatedAt @map("updated_at")
+
+  // Relationships
+  room     Room   @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  lease    Lease? @relation(fields: [leaseId], references: [id], onDelete: SetNull)
+  renter   User   @relation("RenterMaintenanceTickets", fields: [renterId], references: [id], onDelete: Restrict)
+  landlord User   @relation("LandlordMaintenanceTickets", fields: [landlordId], references: [id], onDelete: Restrict)
+
+  @@index([ticketCode])
+  @@index([roomId])
+  @@index([leaseId])
+  @@index([renterId])
+  @@index([landlordId])
+  @@index([status])
+  @@map("maintenance_tickets")
+}

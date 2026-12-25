@@ -1,0 +1,30 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: staylo_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-staylo_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-staylo_password}
+      POSTGRES_DB: ${POSTGRES_DB:-staylo_db}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - staylo_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-staylo_user} -d ${POSTGRES_DB:-staylo_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - staylo_network
+
+volumes:
+  staylo_pgdata:
+    name: staylo_pgdata
+
+networks:
+  staylo_network:
+    name: staylo_network
+    driver: bridge
